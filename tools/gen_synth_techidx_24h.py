@@ -19,6 +19,7 @@ import math
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import List, Sequence
 
@@ -117,6 +118,8 @@ def weekday_of(epoch_day: int) -> int:
 
 def parse_clock(hhmm: str) -> int:
     h, m = map(int, hhmm.split(":"))
+    if not (0 <= h < 24 and 0 <= m < 60) and (h, m) != (24, 0):
+        raise ValueError(f"invalid clock time {hhmm}")
     return h * 60 + m
 
 
@@ -144,7 +147,10 @@ def expand_sessions(calendar: dict, start_date: str, days: int) -> List[Span]:
 
 
 def ticks_to_price(ticks: int, tick_size: float, decimals: int) -> float:
-    return float(f"{ticks * tick_size:.{decimals}f}")
+    price = float(f"{ticks * tick_size:.{decimals}f}")
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("price outside the representable range")
+    return price
 
 
 def generate(params: dict) -> tuple[list[dict], dict]:
@@ -157,8 +163,15 @@ def generate(params: dict) -> tuple[list[dict], dict]:
     annual_vol = float(params["annualVolatility"])
     gap_vol = float(params["sessionGapVolatility"])
     base_volume = float(params["baseVolume"])
-    activity_by_hour: Sequence[float] = params["activityByHour"]
-    assert len(activity_by_hour) == 24
+    activity_by_hour: Sequence[float] = [float(x) for x in params["activityByHour"]]
+    if not math.isfinite(tick_size) or tick_size <= 0:
+        raise ValueError("tickSize must be finite and positive")
+    if not math.isfinite(start_price) or start_price <= 0:
+        raise ValueError("startPrice must be finite and positive")
+    if not all(math.isfinite(x) for x in (annual_vol, gap_vol, base_volume)):
+        raise ValueError("volatility and baseVolume must be finite")
+    if len(activity_by_hour) != 24 or not all(map(math.isfinite, activity_by_hour)):
+        raise ValueError("activityByHour must contain 24 finite values")
 
     spans = expand_sessions(calendar, start_date, days)
     total = sum(s.minutes for s in spans)
@@ -166,7 +179,7 @@ def generate(params: dict) -> tuple[list[dict], dict]:
         raise ValueError(f"too many bars {total}")
 
     rng = Rng(seed)
-    decimals = 2 if abs(tick_size - 0.25) < 1e-12 else 8
+    decimals = max(0, -Decimal(str(tick_size)).as_tuple().exponent)
     avg_session = total / len(spans) if spans else 1
     minute_vol = annual_vol / math.sqrt(TRADING_DAYS_PER_YEAR * avg_session)
     off = int(calendar["utcOffsetMinutes"])
@@ -185,7 +198,7 @@ def generate(params: dict) -> tuple[list[dict], dict]:
             if local_min < 0:
                 local_min += 1440
             hour = int(local_min // 60)
-            activity = float(activity_by_hour[hour])
+            activity = activity_by_hour[hour]
             if activity <= 0:
                 # Maintenance / closed hour: skip bar (should not appear if calendar correct)
                 continue
@@ -206,12 +219,15 @@ def generate(params: dict) -> tuple[list[dict], dict]:
                 if tk < lo:
                     lo = tk
             log_price = lp
-            close_ticks = max(1, round(math.exp(log_price) / tick_size))
+            close_price = math.exp(log_price)
+            if close_price == 0:
+                raise ValueError("simulated price underflow")
+            close_ticks = max(1, round(close_price / tick_size))
             hi = max(hi, close_ticks)
             lo = min(lo, close_ticks)
 
             range_in_sigmas = (
-                ((hi - lo) * tick_size) / math.exp(log_price) / sigma if sigma > 0 else 0
+                ((hi - lo) * tick_size) / close_price / sigma if sigma > 0 else 0
             )
             volume = max(
                 1,
@@ -269,7 +285,7 @@ def write_csv(bars: list[dict], path: Path, offset_minutes: int) -> None:
 def summarize(bars: list[dict], offset_minutes: int) -> dict:
     if not bars:
         return {"barCount": 0}
-    hour_vol = [0.0] * 24
+    hour_vol = [0] * 24
     hour_n = [0] * 24
     off = offset_minutes
     closes = []
@@ -297,12 +313,12 @@ def summarize(bars: list[dict], offset_minutes: int) -> dict:
         mean = sum(rets) / len(rets)
         var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
         ann = math.sqrt(var) * math.sqrt(252)
-    mean_vol = sum(hour_vol) / max(1, sum(1 for n in hour_n if n))
+    mean_vol = sum(hour_vol) / len(bars)
     rel = {
         str(h): (hour_vol[h] / hour_n[h] / mean_vol if hour_n[h] and mean_vol else 0.0)
         for h in range(24)
     }
-    on_tick = all(abs(c / 0.25 - round(c / 0.25)) < 1e-6 for c in closes)
+    on_tick = all(abs(math.remainder(c, 0.25)) < 0.25 * 1e-6 for c in closes)
     return {
         "barCount": len(bars),
         "firstTime": bars[0]["time"],
@@ -344,8 +360,8 @@ def main() -> int:
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     write_csv(bars, out_csv, off)
     summary = summarize(bars, off)
-    Path(args.out_meta).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    Path(args.out_summary).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    Path(args.out_meta).write_text(json.dumps(meta, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    Path(args.out_summary).write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps({"ok": True, "csv": str(out_csv), "summary": summary}, indent=2))
     return 0
 
